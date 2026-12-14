@@ -1,0 +1,89 @@
+{
+  "model": "Hadrian-Qwen4-35B-A3B-Compact-IQ4.gguf",
+  "huggingface_repo": "HadrianLabs/Qwen4-35B-A3B-Hadrian-Compact-IQ4-GGUF",
+  "base_model": "Qwen/Qwen4-35B-A3B",
+  "format": "gguf",
+  "size_bytes": 32113618016,
+  "size_gib": 29.91,
+  "sha256": "1c04cd4f6aa43973d4407f3a5b55c1802ae642921b4445432aeab1aa264b1b10",
+  "evaluated_date": "2026-12-14",
+  "protocol": {
+    "temperature": 0.0,
+    "seed": 42,
+    "thinking": false,
+    "prompt_cache": false,
+    "hardware": "1x NVIDIA RTX 5060 Ti 16 GB (PCIe Gen 5 x8)",
+    "runtime": "llama.cpp (llama-server / llama-perplexity)"
+  },
+  "wikitext2": {
+    "dataset": "Salesforce/wikitext (wikitext-2-raw-v1, test)",
+    "ctx": 512,
+    "scored_tokens": 32768,
+    "ppl": 7.5149,
+    "ppl_se": 0.1125,
+    "baseline_nvfp4_ppl": 7.4991
+  },
+  "bf16_ood_fidelity": {
+    "unseen_domains": 8,
+    "scored_tokens": 1571,
+    "kld_mean_nats": 0.04387,
+    "top1_agree_pct": 94.59,
+    "quant_ppl": 3.3229,
+    "bf16_ppl": 3.3769,
+    "baseline_nvfp4_kld_mean_nats": 0.04608,
+    "baseline_nvfp4_top1_agree_pct": 92.87
+  },
+  "benchmarks": {
+    "gpqa_diamond": {
+      "dataset": "fingertap/GPQA-Diamond",
+      "k": 138,
+      "n": 198,
+      "pct": 69.7,
+      "wilson_95_ci": [62.97, 75.67],
+      "baseline_nvfp4_pct": 67.17,
+      "delta_pp": 2.53,
+      "mcnemar_exact_p": 0.5224
+    },
+    "humaneval": {
+      "dataset": "openai/openai_humaneval",
+      "k": 150,
+      "n": 164,
+      "pct": 91.46,
+      "wilson_95_ci": [86.18, 94.85],
+      "baseline_nvfp4_pct": 90.85,
+      "delta_pp": 0.61,
+      "mcnemar_exact_p": 1.0
+    },
+    "math500": {
+      "dataset": "HuggingFaceH4/MATH-500",
+      "k": 404,
+      "n": 500,
+      "pct": 80.8,
+      "wilson_95_ci": [77.12, 84.02],
+      "baseline_nvfp4_pct": 81.2,
+      "delta_pp": -0.4,
+      "mcnemar_exact_p": 0.88772,
+      "by_level": {
+        "L1": {"k": 38, "n": 43, "pct": 88.37},
+        "L2": {"k": 77, "n": 90, "pct": 85.56},
+        "L3": {"k": 92, "n": 105, "pct": 87.62},
+        "L4": {"k": 106, "n": 128, "pct": 82.81},
+        "L5": {"k": 91, "n": 134, "pct": 67.91}
+      }
+    },
+    "combined_862": {
+      "k": 692,
+      "n": 862,
+      "pct": 80.28,
+      "wilson_95_ci": [77.49, 82.8],
+      "baseline_nvfp4_pct": 79.81,
+      "delta_pp": 0.46,
+      "mcnemar_exact_p": 0.76435
+    }
+  },
+  "throughput_tok_s": {
+    "single_16gb_tuned_decode_prose": 88.7,
+    "single_16gb_tuned_decode_code": 89.5,
+    "single_16gb_tuned_prefill_code": 450.8
+  }
+}

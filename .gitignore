@@ -1,0 +1,7 @@
+.cache/
+runs/
+__pycache__/
+*.pyc
+*.jsonl
+*.parquet
+.env
