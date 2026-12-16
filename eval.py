@@ -1,7 +1,7 @@
-"""Hadrian Labs — OpenAI-Compatible Evaluation & Throughput Harness (v2.0).
+"""Hadrian Labs: OpenAI-Compatible Evaluation & Throughput Harness (v2.0).
 
-Evaluates any local or hosted OpenAI-compatible chat endpoint (Aether,
-llama-server, Ollama, vLLM, SGLang, LM Studio, etc.) across:
+Evaluates any local or hosted OpenAI-compatible chat endpoint (llama-server,
+Ollama, vLLM, SGLang, LM Studio, or custom inference servers) across:
 
 Quality & Capability (`eval.py run`):
   - gpqa_diamond    (198 PhD-level science questions, 4-choice)
