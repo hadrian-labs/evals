@@ -1,38 +1,64 @@
-"""Hadrian Labs — Lightweight OpenAI-Compatible Evaluation Harness.
+"""Hadrian Labs — OpenAI-Compatible Evaluation & Throughput Harness (v2.0).
 
-Evaluates any local or hosted OpenAI-compatible chat endpoint (`llama-server`,
-Ollama, vLLM, SGLang, LM Studio, etc.) on canonical public benchmarks:
-  - GPQA Diamond (198 4-choice PhD-level science questions)
-  - HumanEval    (164 Python coding tasks, strict execution pass@1)
-  - MATH-500     (500 competition math problems, SymPy symbolic equivalence)
+Evaluates any local or hosted OpenAI-compatible chat endpoint (Aether,
+llama-server, Ollama, vLLM, SGLang, LM Studio, etc.) across:
 
-Protocol:
-  - Deterministic greedy decoding by default (temperature=0, seed=42)
-  - Resumable per-item JSONL logging in --out-dir
+Quality & Capability (`eval.py run`):
+  - gpqa_diamond    (198 PhD-level science questions, 4-choice)
+  - humaneval       (164 Python coding tasks, strict execution pass@1)
+  - humaneval_plus  (164 Python coding tasks, EvalPlus ~80x edge-case tests)
+  - mbpp_plus       (378 Python coding tasks, EvalPlus hidden tests)
+  - math500         (500 competition math problems, SymPy equivalence + L1-L5)
+  - ifeval          (541 verifiable instruction-following prompts, strict & loose)
+  - niah_multineedle(15 multi-needle long-context recall checks across 4K..128K)
+  - json_tools      (40 strict JSON schema & OpenAI function/tool-calling tasks)
+
+Throughput & Context Scaling (`eval.py speed`):
+  - Locked decode fixtures (conv, code, struct, prose) with warmup & multi-rep stats
+  - Context-depth prefill & post-prefill decode curve (2K / 8K / 16K / 32K / 64K)
+
+Statistical Comparison (`eval.py compare`):
   - Exact 95% Wilson confidence intervals and two-sided exact paired McNemar tests
-  - Datasets fetched dynamically from Hugging Face at runtime (never bundled)
 
 SECURITY NOTICE:
-  HumanEval executes model-generated Python code locally via subprocess.
-  Only pass --allow-code-exec inside an isolated container/VM or when evaluating
-  models you trust.
+  humaneval, humaneval_plus, and mbpp_plus execute model-generated Python code
+  locally via subprocess. Only pass --allow-code-exec inside an isolated
+  container/VM or when evaluating models you trust.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
 import os
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
+from typing import Any
+
+from graders.ifeval_grader import check_instruction, grade_ifeval_item
+from graders.long_and_tools import (
+    SPEED_DECODE_FIXTURES,
+    SPEED_PREFILL_DEPTHS,
+    build_json_tools_items,
+    build_niah_items,
+    build_prefill_prompt,
+    get_common_tools,
+    grade_json_tools_item,
+    grade_niah_item,
+)
 
 DEFAULT_CACHE_DIR = Path(".cache/datasets")
 DEFAULT_OUT_DIR = Path("runs")
+CODE_EXEC_BENCHES = {"humaneval", "humaneval_plus", "mbpp_plus"}
 
 
 def wilson(k: int, n: int) -> tuple[float, float]:
@@ -57,8 +83,13 @@ def mcnemar_exact(a_only: int, b_only: int) -> float:
     return min(1.0, 2.0 * tail)
 
 
-def ensure_dataset(bench: str, cache_dir: Path) -> list[dict]:
+def ensure_dataset(bench: str, cache_dir: Path, niah_lengths: list[int] | None = None, niah_trials: int = 3) -> list[dict]:
     """Fetch canonical public dataset from Hugging Face on demand and cache locally."""
+    if bench == "niah_multineedle":
+        return build_niah_items(lengths=niah_lengths, trials_per_length=niah_trials)
+    if bench == "json_tools":
+        return build_json_tools_items()
+
     cache_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = cache_dir / f"{bench}.jsonl"
     if not jsonl_path.is_file():
@@ -74,8 +105,19 @@ def ensure_dataset(bench: str, cache_dir: Path) -> list[dict]:
             p = hf_hub_download("openai/openai_humaneval", "openai_humaneval/test-00000-of-00001.parquet", repo_type="dataset")
             rows = pq.read_table(p).to_pylist()
             jsonl_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+        elif bench == "humaneval_plus":
+            p = hf_hub_download("evalplus/humanevalplus", "test.jsonl", repo_type="dataset")
+            jsonl_path.write_text(Path(p).read_text(encoding="utf-8"), encoding="utf-8")
+        elif bench == "mbpp_plus":
+            files = [f for f in list_repo_files("evalplus/mbppplus", repo_type="dataset") if f.endswith(".parquet")]
+            p = hf_hub_download("evalplus/mbppplus", files[0], repo_type="dataset")
+            rows = pq.read_table(p).to_pylist()
+            jsonl_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
         elif bench == "math500":
             p = hf_hub_download("HuggingFaceH4/MATH-500", "test.jsonl", repo_type="dataset")
+            jsonl_path.write_text(Path(p).read_text(encoding="utf-8"), encoding="utf-8")
+        elif bench == "ifeval":
+            p = hf_hub_download("google/IFEval", "ifeval_input_data.jsonl", repo_type="dataset")
             jsonl_path.write_text(Path(p).read_text(encoding="utf-8"), encoding="utf-8")
         else:
             raise ValueError(f"Unsupported benchmark: {bench}")
@@ -85,48 +127,102 @@ def ensure_dataset(bench: str, cache_dir: Path) -> list[dict]:
 
 
 class OpenAIClient:
-    def __init__(self, base_url: str, model: str, api_key: str = "", temperature: float = 0.0,
-                 seed: int = 42, enable_thinking: bool = False, timeout: int = 300):
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        api_key: str = "",
+        temperature: float = 0.0,
+        seed: int = 42,
+        enable_thinking: bool = False,
+        reasoning_effort: str | None = None,
+        timeout: int = 600,
+    ):
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model = model
         self.api_key = api_key
         self.temperature = temperature
         self.seed = seed
         self.enable_thinking = enable_thinking
+        self.reasoning_effort = reasoning_effort
         self.timeout = timeout
 
-    def chat(self, system: str, user: str, max_tokens: int) -> tuple[str, dict]:
-        body = {
+    def chat_full(
+        self,
+        system: str | None,
+        user: str,
+        max_tokens: int,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+        msgs = []
+        if system:
+            msgs.append({"role": "system", "content": system})
+        msgs.append({"role": "user", "content": user})
+
+        ctk: dict[str, Any] = {"enable_thinking": self.enable_thinking}
+        effort = self.reasoning_effort
+        if effort is None and not self.enable_thinking:
+            effort = "none"
+        if effort is not None:
+            ctk["reasoning_effort"] = effort
+
+        body: dict[str, Any] = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            "messages": msgs,
             "temperature": self.temperature,
             "seed": self.seed,
             "max_tokens": max_tokens,
             "cache_prompt": False,
-            "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
+            "chat_template_kwargs": ctk,
         }
+        if effort is not None:
+            body["reasoning_effort"] = effort
+        if tools:
+            body["tools"] = tools
+
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+
         req = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
         t0 = time.time()
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            data = json.loads(r.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                data = json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="replace")[:500]
+            except Exception:
+                pass
+            raise RuntimeError(f"HTTP {e.code} from {self.url}: {err_body}") from e
+
         dt = time.time() - t0
-        msg = ((data.get("choices") or [{}])[0].get("message") or {})
+        msg = (data.get("choices") or [{}])[0].get("message") or {}
         text = msg.get("content") or ""
+        tool_calls = msg.get("tool_calls") or []
         usage = data.get("usage") or {}
         timings = data.get("timings") or {}
         gen_tps = timings.get("predicted_per_second")
+        pre_tps = timings.get("prompt_per_second")
+        comp_det = usage.get("completion_tokens_details") or {}
+        pt_det = usage.get("prompt_tokens_details") or {}
         meta = {
             "wall_s": round(dt, 3),
             "prompt_tokens": usage.get("prompt_tokens"),
+            "cached_tokens": pt_det.get("cached_tokens", timings.get("cache_n", 0)),
             "completion_tokens": usage.get("completion_tokens"),
+            "reasoning_tokens": comp_det.get("reasoning_tokens", 0),
             "gen_tps": round(float(gen_tps), 2) if gen_tps else None,
+            "prefill_tps": round(float(pre_tps), 1) if pre_tps else None,
+            "prompt_ms": round(float(timings["prompt_ms"]), 1) if timings.get("prompt_ms") else None,
+            "draft_offered": timings.get("draft_n"),
+            "draft_accepted": timings.get("draft_n_accepted"),
         }
+        return text, tool_calls, meta
+
+    def chat(self, system: str | None, user: str, max_tokens: int) -> tuple[str, dict[str, Any]]:
+        text, _tc, meta = self.chat_full(system, user, max_tokens)
         return text, meta
 
 
@@ -147,22 +243,28 @@ def extract_gpqa_letter(text: str) -> str:
     return ""
 
 
-def extract_python_code(text: str, prompt: str) -> str:
+def extract_python_code(text: str, prompt: str = "") -> str:
     blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, re.S | re.I)
     code = blocks[0] if blocks else text
-    if re.search(r"^\s*def\s+\w+\s*\(", code, re.M):
+    if prompt and re.search(r"^\s*def\s+\w+\s*\(", code, re.M):
         imports = "\n".join(ln for ln in prompt.splitlines() if ln.startswith(("import ", "from ")))
         return (imports + "\n\n" + code) if imports else code
-    return prompt + "\n" + code
+    return (prompt + "\n" + code) if prompt else code
 
 
-def eval_humaneval_code(full_code: str, test_code: str, entry_point: str, timeout_s: float = 5.0) -> tuple[bool, str]:
-    script = f"{full_code}\n\n{test_code}\n\ncheck({entry_point})\n"
+def eval_python_script(script: str, timeout_s: float = 10.0) -> tuple[bool, str]:
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
         tf.write(script)
         tp = tf.name
     try:
-        r = subprocess.run([sys.executable, "-I", "-B", tp], capture_output=True, text=True, timeout=timeout_s)
+        r = subprocess.run(
+            [sys.executable, "-I", "-B", tp],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
         if r.returncode == 0:
             return True, "ok"
         err = (r.stderr or r.stdout or "nonzero").strip().splitlines()
@@ -176,6 +278,31 @@ def eval_humaneval_code(full_code: str, test_code: str, entry_point: str, timeou
             os.remove(tp)
         except OSError:
             pass
+
+
+def eval_humaneval_code(full_code: str, test_code: str, entry_point: str, timeout_s: float = 10.0) -> tuple[bool, str]:
+    script = f"{full_code}\n\n{test_code}\n\ncheck({entry_point})\n"
+    return eval_python_script(script, timeout_s=timeout_s)
+
+
+def _parse_mbpp_test_list(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    if isinstance(raw, str):
+        try:
+            val = ast.literal_eval(raw)
+            if isinstance(val, list):
+                return [str(x) for x in val]
+        except Exception:
+            pass
+    return []
+
+
+def eval_mbpp_code(code: str, test_code: str, test_imports: Any, timeout_s: float = 10.0) -> tuple[bool, str]:
+    imps = _parse_mbpp_test_list(test_imports)
+    header = "\n".join(imps) + "\n" if imps else ""
+    script = f"{header}{code}\n\n{test_code}\n"
+    return eval_python_script(script, timeout_s=timeout_s)
 
 
 def extract_boxed(text: str) -> str:
@@ -261,9 +388,14 @@ def run_benchmarks(args) -> None:
     cache_dir = Path(args.cache_dir)
     benches = [b.strip() for b in args.benches.split(",") if b.strip()]
 
-    if "humaneval" in benches and not args.allow_code_exec:
-        sys.exit("Refusing to execute HumanEval model-generated code without --allow-code-exec (run inside a container/VM for untrusted models).")
+    need_exec = sorted(CODE_EXEC_BENCHES & set(benches))
+    if need_exec and not args.allow_code_exec:
+        sys.exit(
+            f"Refusing to execute model-generated code for {need_exec} without --allow-code-exec "
+            "(run inside an isolated container/VM for untrusted models)."
+        )
 
+    niah_lengths = [int(x) for x in args.niah_lengths.split(",") if x.strip()] if args.niah_lengths else None
     client = OpenAIClient(
         base_url=args.base_url,
         model=args.model,
@@ -271,20 +403,30 @@ def run_benchmarks(args) -> None:
         temperature=args.temperature,
         seed=args.seed,
         enable_thinking=args.enable_thinking,
+        reasoning_effort=args.reasoning_effort,
+        timeout=args.timeout,
     )
 
     summary_path = out_dir / f"{args.run_name}_summary.json"
-    summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {
-        "run_name": args.run_name,
-        "model": args.model,
-        "temperature": args.temperature,
-        "seed": args.seed,
-        "enable_thinking": args.enable_thinking,
-        "benchmarks": {},
-    }
+    summary = (
+        json.loads(summary_path.read_text(encoding="utf-8"))
+        if summary_path.is_file()
+        else {
+            "run_name": args.run_name,
+            "model": args.model,
+            "temperature": args.temperature,
+            "seed": args.seed,
+            "enable_thinking": args.enable_thinking,
+            **({"reasoning_effort": args.reasoning_effort} if args.reasoning_effort is not None else {}),
+            **({"max_tokens": args.max_tokens} if args.max_tokens is not None else {}),
+            "benchmarks": {},
+        }
+    )
 
     for bench in benches:
-        rows = ensure_dataset(bench, cache_dir)
+        rows = ensure_dataset(bench, cache_dir, niah_lengths=niah_lengths, niah_trials=args.niah_trials)
+        if args.limit and args.limit > 0:
+            rows = rows[: args.limit]
         log_path = out_dir / f"{args.run_name}_{bench}.jsonl"
         done_map: dict[str, dict] = {}
         if log_path.is_file():
@@ -302,10 +444,16 @@ def run_benchmarks(args) -> None:
                     rid = f"gpqa-{idx:03d}"
                     if rid in done_map:
                         continue
-                    ans, meta = client.chat(sys_p, r["question"], max_tokens=1024)
-                    pred = extract_gpqa_letter(ans)
+                    try:
+                        ans, meta = client.chat(sys_p, r["question"], max_tokens=args.max_tokens or 1024)
+                        pred = extract_gpqa_letter(ans)
+                        err = None
+                    except Exception as e:
+                        ans, meta, pred, err = "", {"error": str(e)}, "", str(e)
                     gold = str(r["answer"]).strip().upper()
                     rec = {"id": rid, "gold": gold, "pred": pred, "ok": pred == gold, "meta": meta}
+                    if err:
+                        rec["error"] = err
                     done_map[rid] = rec
                     lf.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     lf.flush()
@@ -313,21 +461,48 @@ def run_benchmarks(args) -> None:
                         k_now = sum(1 for v in done_map.values() if v["ok"])
                         print(f"  [{args.run_name} {bench}] {len(done_map)}/{len(rows)} ok={k_now} ({100*k_now/len(done_map):.1f}%)", flush=True)
 
-            elif bench == "humaneval":
+            elif bench in ("humaneval", "humaneval_plus"):
                 sys_p = "You are an expert Python programmer. Complete the given Python function cleanly. Return ONLY a single ```python code block containing the complete working function (including its signature) with no extra explanation."
+                to_s = 5.0 if bench == "humaneval" else 10.0
                 for idx, r in enumerate(rows):
                     rid = r["task_id"]
                     if rid in done_map:
                         continue
                     user_p = f"Complete the following Python function:\n\n```python\n{r['prompt']}\n```"
-                    ans, meta = client.chat(sys_p, user_p, max_tokens=768)
-                    code = extract_python_code(ans, r["prompt"])
-                    ok, why = eval_humaneval_code(code, r["test"], r["entry_point"])
+                    try:
+                        ans, meta = client.chat(sys_p, user_p, max_tokens=args.max_tokens or 768)
+                        code = extract_python_code(ans, r["prompt"])
+                        ok, why = eval_humaneval_code(code, r["test"], r["entry_point"], timeout_s=to_s)
+                    except Exception as e:
+                        meta, ok, why = {"error": str(e)}, False, f"request_error: {e}"
                     rec = {"id": rid, "ok": ok, "why": why, "meta": meta}
                     done_map[rid] = rec
                     lf.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     lf.flush()
                     if (idx + 1) % 25 == 0 or idx + 1 == len(rows):
+                        k_now = sum(1 for v in done_map.values() if v["ok"])
+                        print(f"  [{args.run_name} {bench}] {len(done_map)}/{len(rows)} ok={k_now} ({100*k_now/len(done_map):.1f}%)", flush=True)
+
+            elif bench == "mbpp_plus":
+                sys_p = "You are an expert Python programmer. Write the requested Python function cleanly. Return ONLY a single ```python code block containing the complete working function (with any needed standard library imports) and no extra explanation."
+                for idx, r in enumerate(rows):
+                    rid = f"Mbpp/{r['task_id']}"
+                    if rid in done_map:
+                        continue
+                    tests = _parse_mbpp_test_list(r.get("test_list"))
+                    sample_assert = tests[0] if tests else ""
+                    user_p = f"{r['prompt']}\n\nYour code should pass this test:\n```python\n{sample_assert}\n```"
+                    try:
+                        ans, meta = client.chat(sys_p, user_p, max_tokens=args.max_tokens or 768)
+                        code = extract_python_code(ans)
+                        ok, why = eval_mbpp_code(code, r["test"], r.get("test_imports"), timeout_s=10.0)
+                    except Exception as e:
+                        meta, ok, why = {"error": str(e)}, False, f"request_error: {e}"
+                    rec = {"id": rid, "ok": ok, "why": why, "meta": meta}
+                    done_map[rid] = rec
+                    lf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    lf.flush()
+                    if (idx + 1) % 40 == 0 or idx + 1 == len(rows):
                         k_now = sum(1 for v in done_map.values() if v["ok"])
                         print(f"  [{args.run_name} {bench}] {len(done_map)}/{len(rows)} ok={k_now} ({100*k_now/len(done_map):.1f}%)", flush=True)
 
@@ -337,10 +512,16 @@ def run_benchmarks(args) -> None:
                     rid = r.get("unique_id") or f"math-{idx:03d}"
                     if rid in done_map:
                         continue
-                    ans, meta = client.chat(sys_p, r["problem"], max_tokens=1536)
-                    pred = extract_boxed(ans)
+                    try:
+                        ans, meta = client.chat(sys_p, r["problem"], max_tokens=args.max_tokens or 1536)
+                        pred = extract_boxed(ans)
+                        err = None
+                    except Exception as e:
+                        ans, meta, pred, err = "", {"error": str(e)}, "", str(e)
                     gold = str(r["answer"]).strip()
                     rec = {"id": rid, "level": r.get("level"), "subject": r.get("subject"), "gold": gold, "pred": pred, "ok": math_equiv(pred, gold), "meta": meta}
+                    if err:
+                        rec["error"] = err
                     done_map[rid] = rec
                     lf.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     lf.flush()
@@ -348,19 +529,277 @@ def run_benchmarks(args) -> None:
                         k_now = sum(1 for v in done_map.values() if v["ok"])
                         print(f"  [{args.run_name} {bench}] {len(done_map)}/{len(rows)} ok={k_now} ({100*k_now/len(done_map):.1f}%)", flush=True)
 
+            elif bench == "ifeval":
+                for idx, r in enumerate(rows):
+                    rid = f"ifeval-{r['key']}"
+                    if rid in done_map:
+                        continue
+                    try:
+                        ans, meta = client.chat(None, r["prompt"], max_tokens=args.max_tokens or 1280)
+                        g = grade_ifeval_item(ans, r["instruction_id_list"], r["kwargs"])
+                        err = None
+                    except Exception as e:
+                        meta = {"error": str(e)}
+                        g = {
+                            "strict_prompt_ok": False, "loose_prompt_ok": False,
+                            "strict_inst_ok": 0, "loose_inst_ok": 0,
+                            "inst_total": len(r["instruction_id_list"]),
+                            "strict_flags": [False] * len(r["instruction_id_list"]),
+                            "loose_flags": [False] * len(r["instruction_id_list"]),
+                        }
+                        err = str(e)
+                    rec = {
+                        "id": rid,
+                        "ok": g["strict_prompt_ok"],
+                        "loose_ok": g["loose_prompt_ok"],
+                        "strict_inst_ok": g["strict_inst_ok"],
+                        "loose_inst_ok": g["loose_inst_ok"],
+                        "inst_total": g["inst_total"],
+                        "instruction_ids": r["instruction_id_list"],
+                        "meta": meta,
+                    }
+                    if err:
+                        rec["error"] = err
+                    done_map[rid] = rec
+                    lf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    lf.flush()
+                    if (idx + 1) % 50 == 0 or idx + 1 == len(rows):
+                        ps = sum(1 for v in done_map.values() if v["ok"])
+                        pl = sum(1 for v in done_map.values() if v.get("loose_ok"))
+                        print(f"  [{args.run_name} {bench}] {len(done_map)}/{len(rows)} strict={100*ps/len(done_map):.1f}% loose={100*pl/len(done_map):.1f}%", flush=True)
+
+            elif bench == "niah_multineedle":
+                sys_p = "You are a precise archive extraction assistant. Follow instructions strictly and return only the requested JSON object."
+                for idx, r in enumerate(rows):
+                    rid = r["id"]
+                    if rid in done_map:
+                        continue
+                    try:
+                        ans, meta = client.chat(sys_p, r["prompt"], max_tokens=args.max_tokens or 128)
+                        g = grade_niah_item(ans, r["needles"])
+                        err = None
+                    except Exception as e:
+                        meta = {"error": str(e)}
+                        g = {"ok": False, "needles_recalled": 0, "needles_total": len(r["needles"]), "per_needle": {}}
+                        err = str(e)
+                    rec = {
+                        "id": rid,
+                        "target_tokens": r["target_tokens"],
+                        "trial": r["trial"],
+                        "depths": r["depths"],
+                        "ok": g["ok"],
+                        "needles_recalled": g["needles_recalled"],
+                        "needles_total": g["needles_total"],
+                        "meta": meta,
+                    }
+                    if err:
+                        rec["error"] = err
+                    done_map[rid] = rec
+                    lf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    lf.flush()
+                    print(
+                        f"  [{args.run_name} {bench}] {rid} in={meta.get('prompt_tokens')} "
+                        f"needles={g['needles_recalled']}/{g['needles_total']} "
+                        f"pre={meta.get('prefill_tps')} t/s dec={meta.get('gen_tps')} t/s",
+                        flush=True,
+                    )
+
+            elif bench == "json_tools":
+                tools_spec = get_common_tools()
+                sys_json = "You are a strict JSON generator. Return ONLY valid raw JSON matching the exact schema and values requested. No prose."
+                sys_tool = "You are a helpful assistant with access to tools. Call the appropriate tool(s) when live data or actions are requested. Do NOT call tools for general knowledge questions or when required parameters (like an email recipient) are missing—instead answer or ask concisely."
+                for idx, r in enumerate(rows):
+                    rid = r["id"]
+                    if rid in done_map:
+                        continue
+                    try:
+                        if r["kind"] == "json_schema":
+                            ans, tc, meta = client.chat_full(sys_json, r["prompt"], max_tokens=args.max_tokens or 512)
+                        else:
+                            ans, tc, meta = client.chat_full(sys_tool, r["prompt"], max_tokens=args.max_tokens or 512, tools=tools_spec)
+                        ok, why = grade_json_tools_item(r, ans, tc)
+                    except Exception as e:
+                        meta, ok, why = {"error": str(e)}, False, f"request_error: {e}"
+                    rec = {"id": rid, "kind": r["kind"], "ok": ok, "why": why, "meta": meta}
+                    done_map[rid] = rec
+                    lf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    lf.flush()
+                    if (idx + 1) % 10 == 0 or idx + 1 == len(rows):
+                        k_now = sum(1 for v in done_map.values() if v["ok"])
+                        print(f"  [{args.run_name} {bench}] {len(done_map)}/{len(rows)} ok={k_now} ({100*k_now/len(done_map):.1f}%)", flush=True)
+
         n = len(rows)
-        k = sum(1 for v in done_map.values() if v["ok"])
+        vals = [done_map[k] for k in done_map if k in {str(r.get("task_id") if bench in ("humaneval", "humaneval_plus") else (f"Mbpp/{r['task_id']}" if bench == "mbpp_plus" else (f"ifeval-{r['key']}" if bench == "ifeval" else (r.get("unique_id") or f"math-{i:03d}" if bench == "math500" else (f"gpqa-{i:03d}" if bench == "gpqa_diamond" else r["id"]))))) for i, r in enumerate(rows)}]
+        if not vals:
+            vals = list(done_map.values())
+        k = sum(1 for v in vals if v["ok"])
         lo, hi = wilson(k, n)
-        tps = sorted(v["meta"]["gen_tps"] for v in done_map.values() if v.get("meta", {}).get("gen_tps"))
+        tps = sorted(v["meta"]["gen_tps"] for v in vals if v.get("meta", {}).get("gen_tps"))
         med_tps = tps[len(tps) // 2] if tps else None
-        summary["benchmarks"][bench] = {
-            "k": k, "n": n, "pct": round(100.0 * k / max(n, 1), 2),
+
+        bench_summary: dict[str, Any] = {
+            "k": k,
+            "n": n,
+            "pct": round(100.0 * k / max(n, 1), 2),
             "wilson_95_ci": [lo, hi],
             "median_gen_tps": med_tps,
             "wall_s": round(time.time() - t0, 1),
         }
+
+        if bench == "ifeval":
+            pl_k = sum(1 for v in vals if v.get("loose_ok"))
+            is_k = sum(int(v.get("strict_inst_ok", 0)) for v in vals)
+            il_k = sum(int(v.get("loose_inst_ok", 0)) for v in vals)
+            itot = sum(int(v.get("inst_total", 0)) for v in vals)
+            bench_summary.update({
+                "prompt_strict_pct": round(100.0 * k / max(n, 1), 2),
+                "prompt_loose_k": pl_k,
+                "prompt_loose_pct": round(100.0 * pl_k / max(n, 1), 2),
+                "prompt_loose_wilson_95_ci": list(wilson(pl_k, n)),
+                "inst_strict_k": is_k,
+                "inst_loose_k": il_k,
+                "inst_total": itot,
+                "inst_strict_pct": round(100.0 * is_k / max(itot, 1), 2),
+                "inst_loose_pct": round(100.0 * il_k / max(itot, 1), 2),
+            })
+        elif bench == "niah_multineedle":
+            tot_needles = sum(int(v.get("needles_total", 0)) for v in vals)
+            rec_needles = sum(int(v.get("needles_recalled", 0)) for v in vals)
+            by_len: dict[str, Any] = {}
+            for L in sorted({int(v["target_tokens"]) for v in vals}):
+                sub = [v for v in vals if int(v["target_tokens"]) == L]
+                sn = sum(int(v["needles_total"]) for v in sub)
+                sr = sum(int(v["needles_recalled"]) for v in sub)
+                pt = [v["meta"]["prefill_tps"] for v in sub if v.get("meta", {}).get("prefill_tps")]
+                dt = [v["meta"]["gen_tps"] for v in sub if v.get("meta", {}).get("gen_tps")]
+                in_toks = [v["meta"]["prompt_tokens"] for v in sub if v.get("meta", {}).get("prompt_tokens")]
+                by_len[f"{L // 1024}k"] = {
+                    "trials_ok": sum(1 for v in sub if v["ok"]),
+                    "trials_total": len(sub),
+                    "needles_recalled": sr,
+                    "needles_total": sn,
+                    "needle_recall_pct": round(100.0 * sr / max(sn, 1), 2),
+                    "median_prompt_tokens": int(statistics.median(in_toks)) if in_toks else None,
+                    "median_prefill_tps": round(statistics.median(pt), 1) if pt else None,
+                    "median_decode_tps": round(statistics.median(dt), 1) if dt else None,
+                }
+            bench_summary.update({
+                "needles_recalled": rec_needles,
+                "needles_total": tot_needles,
+                "needle_recall_pct": round(100.0 * rec_needles / max(tot_needles, 1), 2),
+                "by_length": by_len,
+            })
+        elif bench == "json_tools":
+            js_sub = [v for v in vals if v.get("kind") == "json_schema"]
+            tc_sub = [v for v in vals if v.get("kind") == "tool_call"]
+            bench_summary.update({
+                "json_schema": {
+                    "k": sum(1 for v in js_sub if v["ok"]),
+                    "n": len(js_sub),
+                    "pct": round(100.0 * sum(1 for v in js_sub if v["ok"]) / max(len(js_sub), 1), 2),
+                },
+                "tool_calling": {
+                    "k": sum(1 for v in tc_sub if v["ok"]),
+                    "n": len(tc_sub),
+                    "pct": round(100.0 * sum(1 for v in tc_sub if v["ok"]) / max(len(tc_sub), 1), 2),
+                },
+            })
+        elif bench == "math500":
+            by_lvl = {}
+            for lvl in sorted({v.get("level") for v in vals if v.get("level") is not None}):
+                sub = [v for v in vals if v.get("level") == lvl]
+                lk = sum(1 for v in sub if v["ok"])
+                by_lvl[f"L{lvl}"] = {"k": lk, "n": len(sub), "pct": round(100.0 * lk / max(len(sub), 1), 2)}
+            bench_summary["by_level"] = by_lvl
+
+        summary["benchmarks"][bench] = bench_summary
         summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        print(f"==> DONE [{args.run_name} {bench}]: {k}/{n} = {100*k/n:.2f}% (95% CI [{lo}%, {hi}%], med {med_tps} tok/s)", flush=True)
+        print(f"==> DONE [{args.run_name} {bench}]: {k}/{n} = {100*k/max(n,1):.2f}% (95% CI [{lo}%, {hi}%], med {med_tps} tok/s)", flush=True)
+
+
+def run_speed(args) -> None:
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    client = OpenAIClient(
+        base_url=args.base_url,
+        model=args.model,
+        api_key=args.api_key or os.environ.get("OPENAI_API_KEY", ""),
+        temperature=0.0,
+        seed=42,
+        enable_thinking=False,
+        reasoning_effort="none",
+        timeout=args.timeout,
+    )
+
+    print(f"[speed] warmup on {args.base_url} ({args.model})...", flush=True)
+    client.chat(None, "Warmup: count from 1 to 10 separated by spaces.", max_tokens=32)
+
+    decode_results: dict[str, Any] = {}
+    for name, prompt, max_tok in SPEED_DECODE_FIXTURES:
+        tps_list, wall_list, out_list, acc_list = [], [], [], []
+        for rep in range(args.reps):
+            _txt, meta = client.chat(None, prompt, max_tokens=max_tok)
+            tps = meta.get("gen_tps")
+            if tps is None and meta.get("completion_tokens") and meta.get("wall_s"):
+                tps = round(meta["completion_tokens"] / meta["wall_s"], 2)
+            if tps:
+                tps_list.append(float(tps))
+            wall_list.append(meta["wall_s"])
+            if meta.get("completion_tokens"):
+                out_list.append(int(meta["completion_tokens"]))
+            if meta.get("draft_offered"):
+                acc_list.append(100.0 * (meta.get("draft_accepted") or 0) / meta["draft_offered"])
+            print(f"  [decode:{name} rep {rep+1}/{args.reps}] out={meta.get('completion_tokens')} dec={tps} t/s wall={meta['wall_s']}s", flush=True)
+        decode_results[name] = {
+            "reps": args.reps,
+            "median_tok_s": round(statistics.median(tps_list), 2) if tps_list else None,
+            "mean_tok_s": round(statistics.mean(tps_list), 2) if tps_list else None,
+            "std_tok_s": round(statistics.stdev(tps_list), 2) if len(tps_list) > 1 else 0.0,
+            "median_out_tokens": int(statistics.median(out_list)) if out_list else None,
+            "mean_draft_accept_pct": round(statistics.mean(acc_list), 1) if acc_list else None,
+            "samples_tok_s": tps_list,
+        }
+
+    depths = [int(x) for x in args.prefill_depths.split(",") if x.strip()]
+    prefill_results: dict[str, Any] = {}
+    for d in depths:
+        ptps_list, dtps_list, in_list, pm_list = [], [], [], []
+        for rep in range(args.prefill_reps):
+            nonce = uuid.uuid4().hex[:8]
+            p = build_prefill_prompt(d, seed_offset=rep + 1, nonce=nonce)
+            _txt, meta = client.chat(None, p, max_tokens=64)
+            if meta.get("prefill_tps"):
+                ptps_list.append(float(meta["prefill_tps"]))
+            if meta.get("gen_tps"):
+                dtps_list.append(float(meta["gen_tps"]))
+            if meta.get("prompt_tokens"):
+                in_list.append(int(meta["prompt_tokens"]))
+            if meta.get("prompt_ms"):
+                pm_list.append(float(meta["prompt_ms"]))
+            print(
+                f"  [prefill:{d//1024}k rep {rep+1}/{args.prefill_reps}] in={meta.get('prompt_tokens')} (c={meta.get('cached_tokens', 0)}) "
+                f"pp={meta.get('prefill_tps')} t/s tg={meta.get('gen_tps')} t/s ttft={meta.get('prompt_ms')}ms",
+                flush=True,
+            )
+        prefill_results[f"{d // 1024}k"] = {
+            "target_tokens": d,
+            "median_prompt_tokens": int(statistics.median(in_list)) if in_list else None,
+            "median_prefill_tok_s": round(statistics.median(ptps_list), 1) if ptps_list else None,
+            "median_decode_tok_s": round(statistics.median(dtps_list), 1) if dtps_list else None,
+            "median_prompt_ms": round(statistics.median(pm_list), 1) if pm_list else None,
+            "samples_prefill_tok_s": ptps_list,
+        }
+
+    report = {
+        "run_name": args.run_name,
+        "model": args.model,
+        "hardware_label": args.hardware_label,
+        "decode": decode_results,
+        "prefill": prefill_results,
+    }
+    out_path = out_dir / f"{args.run_name}_speed.json"
+    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"==> SAVED SPEED REPORT: {out_path}", flush=True)
 
 
 def compare_runs(path_a: str, path_b: str) -> None:
@@ -392,32 +831,123 @@ def compare_runs(path_a: str, path_b: str) -> None:
     }, indent=2))
 
 
+def run_selftest() -> None:
+    """Verify all deterministic graders offline without a running server."""
+    # 1. All 25 IFEval checkers
+    cases = [
+        ("keywords:existence", "Blackwell GPUs run fast.", {"keywords": ["blackwell", "fast"]}, True),
+        ("keywords:existence", "Blackwell GPUs run.", {"keywords": ["blackwell", "fast"]}, False),
+        ("keywords:frequency", "cat dog cat cat", {"keyword": "cat", "frequency": 3, "relation": "at least"}, True),
+        ("keywords:forbidden_words", "Clean reply without banned term.", {"forbidden_words": ["apple"]}, True),
+        ("keywords:forbidden_words", "An apple a day.", {"forbidden_words": ["apple"]}, False),
+        ("keywords:letter_frequency", "banana", {"letter": "a", "let_frequency": 3, "let_relation": "at least"}, True),
+        ("language:response_language", "Bonjour tout le monde, comment allez-vous aujourd'hui?", {"language": "fr"}, True),
+        ("length_constraints:number_sentences", "First one. Second one. Third one.", {"num_sentences": 3, "relation": "at least"}, True),
+        ("length_constraints:number_paragraphs", "Para one.\n***\nPara two.\n***\nPara three.", {"num_paragraphs": 3}, True),
+        ("length_constraints:number_words", "one two three four", {"num_words": 5, "relation": "less than"}, True),
+        ("length_constraints:nth_paragraph_first_word", "Alpha first.\n\nBeta second.", {"num_paragraphs": 2, "nth_paragraph": 2, "first_word": "beta"}, True),
+        ("detectable_content:number_placeholders", "Dear [Name], welcome to [City].", {"num_placeholders": 2}, True),
+        ("detectable_content:postscript", "Main body here.\n\nP.S. See you soon.", {"postscript_marker": "P.S."}, True),
+        ("detectable_format:number_bullet_lists", "Items:\n* one\n* two\n- three", {"num_bullets": 3}, True),
+        ("detectable_format:constrained_response", "My answer is yes.", {}, True),
+        ("detectable_format:number_highlighted_sections", "This is *important* and *critical*.", {"num_highlights": 2}, True),
+        ("detectable_format:multiple_sections", "Section 1\nFoo\nSection 2\nBar", {"section_spliter": "Section", "num_sections": 2}, True),
+        ("detectable_format:json_format", '```json\n{"a": 1}\n```', {}, True),
+        ("detectable_format:title", "<<Orbital Relay>>\nBody text.", {}, True),
+        ("combination:repeat_prompt", "Repeat me. Sure, here is more.", {"prompt_to_repeat": "Repeat me."}, True),
+        ("combination:two_responses", "First reply.\n******\nSecond reply.", {}, True),
+        ("change_case:capital_word_frequency", "HELLO WORLD today", {"capital_frequency": 2, "capital_relation": "at least"}, True),
+        ("change_case:english_capital", "ALL CAPS ENGLISH SENTENCE HERE.", {}, True),
+        ("change_case:english_lowercase", "all lowercase english sentence here.", {}, True),
+        ("startend:end_checker", "Done with everything. Hope this helps!", {"end_phrase": "Hope this helps!"}, True),
+        ("startend:quotation", '"Wrapped in double quotes."', {}, True),
+        ("punctuation:no_comma", "No commas at all here.", {}, True),
+        ("punctuation:no_comma", "Wait, there is one.", {}, False),
+    ]
+    for iid, txt, kw, exp in cases:
+        got = check_instruction(iid, txt, kw)
+        assert got is exp, f"IFEval selftest failed on {iid}: expected {exp}, got {got}"
+
+    # Loose wrapper test (intro line stripped)
+    g = grade_ifeval_item("Sure! Here it is:\n\"Quoted cleanly.\"", ["startend:quotation"], [{}])
+    assert not g["strict_prompt_ok"] and g["loose_prompt_ok"], f"Loose transform failed: {g}"
+
+    # 2. NIAH generator & grader
+    niah = build_niah_items(lengths=[4096], trials_per_length=1)
+    assert len(niah) == 1
+    ng = grade_niah_item(json.dumps(niah[0]["needles"]), niah[0]["needles"])
+    assert ng["ok"] and ng["needles_recalled"] == 3
+
+    # 3. JSON & Tool-Calling grader
+    jt = build_json_tools_items()
+    assert len(jt) == 40
+    ok, why = grade_json_tools_item(jt[0], '{"name":"Ada Lovelace","year":1843,"active":true,"tags":["a","b","c"]}', [])
+    assert ok, why
+    ok2, why2 = grade_json_tools_item(jt[20], "", [{"function": {"name": "get_weather", "arguments": '{"city":"Auckland","unit":"celsius"}'}}])
+    assert ok2, why2
+    ok3, why3 = grade_json_tools_item(jt[36], "17 * 23 = 391.", [])
+    assert ok3, why3
+
+    # 4. Math & GPQA helpers
+    assert math_equiv(r"\frac{1}{2}", "0.5")
+    assert extract_gpqa_letter("Therefore, Answer: C") == "C"
+    print("SELFTEST PASS: all 25 IFEval checkers, loose transforms, NIAH, JSON/Tools (40 items), Math, and GPQA verified!")
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Hadrian Labs OpenAI-compatible evaluation harness")
+    ap = argparse.ArgumentParser(description="Hadrian Labs OpenAI-compatible evaluation & speed harness")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    r = sub.add_parser("run", help="Run benchmarks against an OpenAI-compatible endpoint")
+    r = sub.add_parser("run", help="Run quality/reliability benchmarks against an OpenAI-compatible endpoint")
     r.add_argument("--base-url", default="http://127.0.0.1:8090/v1", help="OpenAI-compatible base URL")
     r.add_argument("--model", default="local", help="Model ID sent to /chat/completions")
     r.add_argument("--run-name", required=True, help="Short label for output files")
     r.add_argument("--api-key", default="", help="Optional Bearer token (or set OPENAI_API_KEY)")
-    r.add_argument("--benches", default="gpqa_diamond,humaneval,math500", help="Comma-separated benchmarks")
+    r.add_argument(
+        "--benches",
+        default="gpqa_diamond,humaneval,humaneval_plus,mbpp_plus,math500,ifeval,niah_multineedle,json_tools",
+        help="Comma-separated benchmarks",
+    )
     r.add_argument("--temperature", type=float, default=0.0)
     r.add_argument("--seed", type=int, default=42)
     r.add_argument("--enable-thinking", action="store_true", help="Enable model reasoning/thinking mode")
-    r.add_argument("--allow-code-exec", action="store_true", help="Required to execute HumanEval generated Python locally")
+    r.add_argument("--reasoning-effort", default=None, help="Optional reasoning_effort (none, low, medium, high)")
+    r.add_argument("--max-tokens", type=int, default=None, help="Override per-benchmark max_tokens")
+    r.add_argument("--timeout", type=int, default=600, help="HTTP request timeout in seconds")
+    r.add_argument("--limit", type=int, default=0, help="Optional max items per benchmark (0 = full dataset)")
+    r.add_argument("--niah-lengths", default="4096,16384,32768,65536,131072", help="Comma-separated NIAH token lengths")
+    r.add_argument("--niah-trials", type=int, default=3, help="Trials per NIAH context length")
+    r.add_argument("--allow-code-exec", action="store_true", help="Required to execute generated Python locally")
     r.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
     r.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
+
+    s = sub.add_parser("speed", help="Run standardized decode & context-depth prefill benchmarks")
+    s.add_argument("--base-url", default="http://127.0.0.1:8090/v1")
+    s.add_argument("--model", default="local")
+    s.add_argument("--run-name", required=True)
+    s.add_argument("--hardware-label", default="")
+    s.add_argument("--api-key", default="")
+    s.add_argument("--reps", type=int, default=3, help="Measured repetitions per decode fixture")
+    s.add_argument("--prefill-depths", default=",".join(str(x) for x in SPEED_PREFILL_DEPTHS))
+    s.add_argument("--prefill-reps", type=int, default=2, help="Measured repetitions per prefill depth")
+    s.add_argument("--timeout", type=int, default=600)
+    s.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
 
     c = sub.add_parser("compare", help="Compute exact paired McNemar statistics between two JSONL logs")
     c.add_argument("run_a", help="Candidate JSONL log")
     c.add_argument("run_b", help="Baseline JSONL log")
 
+    sub.add_parser("selftest", help="Run offline unit tests on all deterministic graders")
+
     args = ap.parse_args()
     if args.cmd == "run":
         run_benchmarks(args)
+    elif args.cmd == "speed":
+        run_speed(args)
     elif args.cmd == "compare":
         compare_runs(args.run_a, args.run_b)
+    elif args.cmd == "selftest":
+        run_selftest()
 
 
 if __name__ == "__main__":

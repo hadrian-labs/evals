@@ -1,0 +1,184 @@
+{
+  "model": "Hadrian-Qwen4-35B-A3B-Blackwell-V2.aether",
+  "huggingface_repo": "HadrianLabs/Qwen4-35B-A3B-Hadrian-Blackwell-V2-Aether",
+  "base_model": "Qwen/Qwen4-35B-A3B",
+  "format": "aether",
+  "size_bytes": 34325537405,
+  "size_gib": 31.97,
+  "sha256": "3327c850495a34fb637137e289d631b132632b2956b05fd7acdf16784eac9c2a",
+  "evaluated_date": "2026-12-16",
+  "protocol": {
+    "temperature": 0.0,
+    "seed": 42,
+    "thinking": false,
+    "reasoning_effort": "none",
+    "prompt_cache": false,
+    "kv_cache": "int8",
+    "drafter": "dflash2",
+    "runtime": "Hadrian Aether v1.0.0 (sm_120)",
+    "hardware_core_evals": "1x NVIDIA RTX 5060 Ti 16 GB (PCIe Gen 5 x8)",
+    "hardware_extended_evals": "2x NVIDIA RTX 5060 Ti 16 GB (PCIe Gen 5 x8 + Gen 4 x4, --gpu-mode peer, 100% GPU)"
+  },
+  "wikitext2": {
+    "dataset": "Salesforce/wikitext (wikitext-2-raw-v1, test)",
+    "ctx": 512,
+    "scored_tokens": 32768,
+    "ppl": 7.4833,
+    "ppl_se": 0.1114,
+    "baseline_nvfp4_ppl": 7.4991,
+    "delta_ppl": -0.0158
+  },
+  "bf16_ood_fidelity": {
+    "unseen_domains": 8,
+    "scored_tokens": 1571,
+    "kld_mean_nats": 0.0429,
+    "top1_agree_pct": 93.57,
+    "quant_ppl": 3.3721,
+    "bf16_ppl": 3.3769,
+    "baseline_nvfp4_kld_mean_nats": 0.04608,
+    "baseline_nvfp4_top1_agree_pct": 92.87,
+    "kld_reduction_pct": 6.9
+  },
+  "benchmarks": {
+    "gpqa_diamond": {
+      "dataset": "fingertap/GPQA-Diamond",
+      "k": 136,
+      "n": 198,
+      "pct": 68.69,
+      "wilson_95_ci": [61.9, 74.7],
+      "baseline_nvfp4_pct": 67.17,
+      "delta_pp": 1.52,
+      "mcnemar_exact_p": 0.749,
+      "median_gen_tps": 209.7
+    },
+    "humaneval": {
+      "dataset": "openai/openai_humaneval",
+      "k": 151,
+      "n": 164,
+      "pct": 92.07,
+      "wilson_95_ci": [86.9, 95.3],
+      "baseline_nvfp4_pct": 90.85,
+      "delta_pp": 1.22,
+      "mcnemar_exact_p": 0.754,
+      "median_gen_tps": 277.6
+    },
+    "math500": {
+      "dataset": "HuggingFaceH4/MATH-500",
+      "k": 421,
+      "n": 500,
+      "pct": 84.2,
+      "wilson_95_ci": [80.7, 87.1],
+      "baseline_nvfp4_pct": 81.2,
+      "delta_pp": 3.0,
+      "mcnemar_exact_p": 0.04,
+      "median_gen_tps": 207.7,
+      "by_level": {
+        "L1": {"k": 40, "n": 43, "pct": 93.02},
+        "L2": {"k": 82, "n": 90, "pct": 91.11},
+        "L3": {"k": 96, "n": 105, "pct": 91.43},
+        "L4": {"k": 104, "n": 128, "pct": 81.25},
+        "L5": {"k": 99, "n": 134, "pct": 73.88}
+      }
+    },
+    "combined_862": {
+      "k": 708,
+      "n": 862,
+      "pct": 82.13,
+      "wilson_95_ci": [79.4, 84.5],
+      "baseline_nvfp4_pct": 79.81,
+      "delta_pp": 2.32,
+      "mcnemar_exact_p": 0.052
+    },
+    "humaneval_plus": {
+      "dataset": "evalplus/humanevalplus",
+      "k": 141,
+      "n": 164,
+      "pct": 85.98,
+      "wilson_95_ci": [79.83, 90.47],
+      "median_gen_tps": 363.8
+    },
+    "mbpp_plus": {
+      "dataset": "evalplus/mbppplus",
+      "k": 288,
+      "n": 378,
+      "pct": 76.19,
+      "wilson_95_ci": [71.65, 80.21],
+      "median_gen_tps": 277.6
+    },
+    "ifeval": {
+      "dataset": "google/IFEval",
+      "n": 541,
+      "prompt_strict_k": 423,
+      "prompt_strict_pct": 78.19,
+      "prompt_strict_wilson_95_ci": [74.52, 81.46],
+      "prompt_loose_k": 447,
+      "prompt_loose_pct": 82.62,
+      "prompt_loose_wilson_95_ci": [79.2, 85.58],
+      "inst_strict_k": 706,
+      "inst_loose_k": 732,
+      "inst_total": 834,
+      "inst_strict_pct": 84.65,
+      "inst_loose_pct": 87.77,
+      "median_gen_tps": 129.6
+    },
+    "niah_multineedle": {
+      "trials_ok": 15,
+      "trials_total": 15,
+      "trial_pct": 100.0,
+      "wilson_95_ci": [79.61, 100.0],
+      "needles_recalled": 45,
+      "needles_total": 45,
+      "needle_recall_pct": 100.0,
+      "by_length": {
+        "4k": {"median_prompt_tokens": 4024, "needles": "9/9", "recall_pct": 100.0, "median_prefill_tps": 5914.2, "median_decode_tps": 237.6},
+        "16k": {"median_prompt_tokens": 16281, "needles": "9/9", "recall_pct": 100.0, "median_prefill_tps": 7203.7, "median_decode_tps": 249.9},
+        "32k": {"median_prompt_tokens": 32633, "needles": "9/9", "recall_pct": 100.0, "median_prefill_tps": 7342.2, "median_decode_tps": 253.0},
+        "64k": {"median_prompt_tokens": 65335, "needles": "9/9", "recall_pct": 100.0, "median_prefill_tps": 7232.9, "median_decode_tps": 253.5},
+        "128k": {"median_prompt_tokens": 134220, "needles": "9/9", "recall_pct": 100.0, "median_prefill_tps": 7354.8, "median_decode_tps": 216.1}
+      }
+    },
+    "json_tools": {
+      "k": 37,
+      "n": 40,
+      "pct": 92.5,
+      "wilson_95_ci": [80.14, 97.42],
+      "json_schema": {"k": 19, "n": 20, "pct": 95.0},
+      "tool_calling": {"k": 18, "n": 20, "pct": 90.0},
+      "median_gen_tps": 226.8
+    }
+  },
+  "speed_v1_0_0": {
+    "single_16gb_rtx5060ti": {
+      "hardware": "1x NVIDIA RTX 5060 Ti 16 GB (PCIe Gen 5 x8, VRAM + pinned RAM, --ple-io ram)",
+      "decode_median_tok_s": {
+        "conv": 145.3,
+        "code": 196.5,
+        "struct_json": 264.4,
+        "prose": 119.0
+      },
+      "prefill_cold_median_tok_s": {
+        "2k": {"prompt_tokens": 2008, "prefill_tok_s": 5336.4, "ttft_ms": 376.7, "decode_tok_s": 174.6},
+        "8k": {"prompt_tokens": 8349, "prefill_tok_s": 8147.4, "ttft_ms": 1024.9, "decode_tok_s": 161.1},
+        "16k": {"prompt_tokens": 16814, "prefill_tok_s": 8189.5, "ttft_ms": 2053.3, "decode_tok_s": 152.0},
+        "32k": {"prompt_tokens": 33694, "prefill_tok_s": 7231.4, "ttft_ms": 4671.9, "decode_tok_s": 114.8},
+        "64k": {"prompt_tokens": 67463, "prefill_tok_s": 7312.3, "ttft_ms": 9226.0, "decode_tok_s": 108.8}
+      }
+    },
+    "dual_16gb_rtx5060ti_peer": {
+      "hardware": "2x NVIDIA RTX 5060 Ti 16 GB (PCIe Gen 5 x8 + Gen 4 x4, --gpu-mode peer, 100% GPU)",
+      "decode_median_tok_s": {
+        "conv": 189.9,
+        "code": 201.2,
+        "struct_json": 212.4,
+        "prose": 102.4
+      },
+      "prefill_cold_median_tok_s": {
+        "2k": {"prompt_tokens": 1996, "prefill_tok_s": 4262.5, "ttft_ms": 468.9, "decode_tok_s": 131.9},
+        "8k": {"prompt_tokens": 8337, "prefill_tok_s": 6742.5, "ttft_ms": 1236.7, "decode_tok_s": 134.4},
+        "16k": {"prompt_tokens": 16801, "prefill_tok_s": 7223.9, "ttft_ms": 2325.8, "decode_tok_s": 137.7},
+        "32k": {"prompt_tokens": 33681, "prefill_tok_s": 7177.7, "ttft_ms": 4692.6, "decode_tok_s": 101.7},
+        "64k": {"prompt_tokens": 67450, "prefill_tok_s": 7807.9, "ttft_ms": 8639.6, "decode_tok_s": 150.0}
+      }
+    }
+  }
+}
