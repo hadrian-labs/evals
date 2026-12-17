@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/hadrian-labs-banner.png" alt="Hadrian Labs" width="100%">
+</p>
+
 # Hadrian Labs: Evals
 
 A deterministic, open-source evaluation and throughput harness for any OpenAI-compatible `/v1/chat/completions` endpoint (`llama.cpp` / `llama-server`, Ollama, vLLM, SGLang, LM Studio, or custom inference servers).
