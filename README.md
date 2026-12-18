@@ -28,11 +28,11 @@ python eval.py run \
   --base-url http://127.0.0.1:8090/v1 \
   --model my-model \
   --run-name baseline-run \
-  --benches gpqa_diamond,humaneval,humaneval_plus,mbpp_plus,math500,ifeval,niah_multineedle,json_tools \
+  --benches gpqa_diamond,humaneval,humaneval_plus,mbpp_plus,math500,ifeval,mmlu_pro,niah_multineedle,json_tools \
   --allow-code-exec
 ```
 
-For a quick smoke test across suites, add `--limit 10`. Results are written per benchmark as resumable `.jsonl` logs plus summary JSON files under `runs/`.
+For a quick smoke test across suites, add `--limit 10`. To benchmark reasoning mode (`thinking=on`) with automatic `4096`-token output headroom and `<think>` stripping, add `--enable-thinking`. Results are written per benchmark as resumable `.jsonl` logs plus summary JSON files under `runs/`. If a run hits transient server or memory-guard errors, re-run with `--retry-errors` to purge and re-score only the failed transport rows cleanly.
 
 ### 2. Run Standardized Speed & Cold-Prefill Benchmarks
 
@@ -70,7 +70,8 @@ External datasets are downloaded dynamically from Hugging Face at runtime into `
 | `humaneval_plus` | `evalplus/humanevalplus` | `164` | Strict `pass@1` execution against EvalPlus ~80x edge-case test suite (`10s` timeout) |
 | `mbpp_plus` | `evalplus/mbppplus` | `378` | Strict `pass@1` execution against EvalPlus hidden test suite (`10s` timeout) |
 | `math500` | `HuggingFaceH4/MATH-500` | `500` | `\boxed{}` extraction + `SymPy` symbolic equivalence (`max_tokens=1536`, L1-L5 breakdown) |
-| `ifeval` | `google/IFEval` | `541` | All 25 deterministic Google IFEval constraint verifiers (Strict & Loose, Prompt & Instruction levels) |
+| `ifeval` | `google/IFEval` | `541` | All 25 deterministic Google IFEval constraint verifiers (Strict & Loose, Prompt & Instruction levels + `avg4` composite) |
+| `mmlu_pro` | `TIGER-Lab/MMLU-Pro` | `700` *(default)* / `12,032` | 10-choice (`A–J`) across 14 disciplines; fixed-seed stratified `50/subject` default (`--mmlu-pro-per-subject 0` for full test set) |
 | `niah_multineedle` | Deterministic generator (`graders/long_and_tools.py`) | `15 x 3` | 3 independent passkeys per depth (`4K` to `128K` default), exact recall + prefill/decode timings |
 | `json_tools` | Deterministic suite (`graders/long_and_tools.py`) | `40` | 20 strict JSON Schema validations + 20 OpenAI `tools` calls (including 4 abstention tests) |
 
@@ -84,8 +85,10 @@ External datasets are downloaded dynamically from Hugging Face at runtime into `
 | `run` | `--model` | `local` | Model ID passed to `/chat/completions` |
 | `run` | `--api-key` | `""` | Optional Bearer token (or set `OPENAI_API_KEY`) |
 | `run` | `--temperature` / `--seed` | `0.0` / `42` | Deterministic greedy decoding defaults |
-| `run` | `--enable-thinking` | `false` | Opt in to model reasoning/thinking mode (off by default to test raw weights directly) |
+| `run` | `--enable-thinking` | `false` | Opt in to model reasoning/thinking mode (auto-raises default `max_tokens` to `4096` and strips `<think>` blocks cleanly) |
 | `run` | `--reasoning-effort` | `None` | Optional reasoning effort (`none`, `low`, `medium`, `high`) |
+| `run` | `--mmlu-pro-per-subject` | `50` | Stratified cap per MMLU-Pro discipline (`50` = `700` items with `seed=42`; `0` = full `12,032` test set) |
+| `run` | `--retry-errors` | `false` | When resuming a `.jsonl` log, purge and re-score any prior HTTP/server error rows so final runs verify `0` server errors |
 | `run` | `--niah-lengths` / `--niah-trials` | `4096,16384,32768,65536,131072` / `3` | Context lengths and trials per length for `niah_multineedle` |
 | `run` | `--limit` | `0` | Cap items per suite (`0` runs the full dataset) |
 | `run` | `--allow-code-exec` | `false` | Required opt-in for executing model-generated Python (`humaneval`, `humaneval_plus`, `mbpp_plus`) |
@@ -96,9 +99,9 @@ External datasets are downloaded dynamically from Hugging Face at runtime into `
 
 ## Reproducibility Notes
 
-- **Greedy defaults:** All suites default to `temperature=0.0`, `seed=42`, and `thinking=off` so differences between builds reflect weight quality rather than sampling variance or variable reasoning budgets.
-- **Resumable logs:** Each benchmark appends completed items to `runs/<run-name>_<bench>.jsonl` and skips already-completed item IDs if restarted.
-- **Confidence intervals:** Every summary JSON reports exact `k/n` counts, percentage scores, 95% Wilson confidence intervals, and median decode throughput.
+- **Greedy defaults:** All suites default to `temperature=0.0`, `seed=42`, and `thinking=off` so differences between builds reflect weight quality rather than sampling variance or variable reasoning budgets. Pass `--enable-thinking` to benchmark reasoning mode under the same deterministic graders.
+- **Resumable logs & zero-error hygiene:** Each benchmark appends completed items to `runs/<run-name>_<bench>.jsonl` and skips already-completed item IDs if restarted. Pass `--retry-errors` to automatically purge and re-score transient HTTP/timeout error rows; every summary JSON records `server_errors`.
+- **Confidence intervals:** Every summary JSON reports exact `k/n` counts, percentage scores, 95% Wilson confidence intervals, per-category / per-level breakdowns (`MATH-500` L1–L5, `MMLU-Pro` 14 disciplines, `NIAH` by length), and median decode throughput.
 
 ---
 

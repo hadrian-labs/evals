@@ -1,4 +1,4 @@
-"""Hadrian Labs: OpenAI-Compatible Evaluation & Throughput Harness (v2.0).
+"""Hadrian Labs: OpenAI-Compatible Evaluation & Throughput Harness (v2.1).
 
 Evaluates any local or hosted OpenAI-compatible chat endpoint (llama-server,
 Ollama, vLLM, SGLang, LM Studio, or custom inference servers) across:
@@ -9,7 +9,8 @@ Quality & Capability (`eval.py run`):
   - humaneval_plus  (164 Python coding tasks, EvalPlus ~80x edge-case tests)
   - mbpp_plus       (378 Python coding tasks, EvalPlus hidden tests)
   - math500         (500 competition math problems, SymPy equivalence + L1-L5)
-  - ifeval          (541 verifiable instruction-following prompts, strict & loose)
+  - ifeval          (541 verifiable instruction-following prompts, strict & loose + avg4)
+  - mmlu_pro        (TIGER-Lab/MMLU-Pro, 10-choice across 14 disciplines; stratified 700 default or full 12,032)
   - niah_multineedle(15 multi-needle long-context recall checks across 4K..128K)
   - json_tools      (40 strict JSON schema & OpenAI function/tool-calling tasks)
 
@@ -32,6 +33,7 @@ import ast
 import json
 import math
 import os
+import random
 import re
 import statistics
 import subprocess
@@ -59,6 +61,47 @@ from graders.long_and_tools import (
 DEFAULT_CACHE_DIR = Path(".cache/datasets")
 DEFAULT_OUT_DIR = Path("runs")
 CODE_EXEC_BENCHES = {"humaneval", "humaneval_plus", "mbpp_plus"}
+MMLU_PRO_LETTERS = "ABCDEFGHIJ"
+
+
+def stratify_mmlu_pro(rows: list[dict], per_subject: int = 50, seed: int = 42) -> list[dict]:
+    """Deterministically sample up to `per_subject` items from each MMLU-Pro category (0 = all)."""
+    if per_subject <= 0:
+        return list(rows)
+    by_cat: dict[str, list[dict]] = {}
+    for r in rows:
+        by_cat.setdefault(str(r.get("category", "other")), []).append(r)
+    rng = random.Random(seed)
+    out: list[dict] = []
+    for cat in sorted(by_cat):
+        items = list(by_cat[cat])
+        rng.shuffle(items)
+        out.extend(items[:per_subject])
+    return out
+
+
+def is_server_error_row(rec: dict[str, Any]) -> bool:
+    """Detect transient transport/server error rows so --retry-errors can cleanly re-score them."""
+    if rec.get("error"):
+        return True
+    why = str(rec.get("why") or "")
+    if why.startswith("request_error") or "HTTP 500" in why or "HTTP 502" in why or "HTTP 503" in why:
+        return True
+    meta = rec.get("meta") or {}
+    if isinstance(meta, dict) and meta.get("error"):
+        return True
+    return False
+
+
+def strip_think(text: str) -> str:
+    """Strip inline <think>...</think> reasoning blocks if a server embeds them in message.content."""
+    if not text:
+        return ""
+    if "</think>" in text:
+        return text.split("</think>", 1)[1].strip()
+    if "<think>" in text:
+        return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    return text.strip()
 
 
 def wilson(k: int, n: int) -> tuple[float, float]:
@@ -83,47 +126,63 @@ def mcnemar_exact(a_only: int, b_only: int) -> float:
     return min(1.0, 2.0 * tail)
 
 
-def ensure_dataset(bench: str, cache_dir: Path, niah_lengths: list[int] | None = None, niah_trials: int = 3) -> list[dict]:
+def ensure_dataset(
+    bench: str,
+    cache_dir: Path,
+    niah_lengths: list[int] | None = None,
+    niah_trials: int = 3,
+    mmlu_pro_per_subject: int = 50,
+    seed: int = 42,
+) -> list[dict]:
     """Fetch canonical public dataset from Hugging Face on demand and cache locally."""
     if bench == "niah_multineedle":
         return build_niah_items(lengths=niah_lengths, trials_per_length=niah_trials)
     if bench == "json_tools":
         return build_json_tools_items()
 
+    cache_key = "mmlu_pro" if bench == "mmlu_pro_strat700" else bench
     cache_dir.mkdir(parents=True, exist_ok=True)
-    jsonl_path = cache_dir / f"{bench}.jsonl"
+    jsonl_path = cache_dir / f"{cache_key}.jsonl"
     if not jsonl_path.is_file():
         import pyarrow.parquet as pq
         from huggingface_hub import hf_hub_download, list_repo_files
 
-        if bench == "gpqa_diamond":
+        if cache_key == "gpqa_diamond":
             files = [f for f in list_repo_files("fingertap/GPQA-Diamond", repo_type="dataset") if f.endswith(".parquet")]
             p = hf_hub_download("fingertap/GPQA-Diamond", files[0], repo_type="dataset")
             rows = pq.read_table(p).to_pylist()
             jsonl_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
-        elif bench == "humaneval":
+        elif cache_key == "humaneval":
             p = hf_hub_download("openai/openai_humaneval", "openai_humaneval/test-00000-of-00001.parquet", repo_type="dataset")
             rows = pq.read_table(p).to_pylist()
             jsonl_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
-        elif bench == "humaneval_plus":
+        elif cache_key == "humaneval_plus":
             p = hf_hub_download("evalplus/humanevalplus", "test.jsonl", repo_type="dataset")
             jsonl_path.write_text(Path(p).read_text(encoding="utf-8"), encoding="utf-8")
-        elif bench == "mbpp_plus":
+        elif cache_key == "mbpp_plus":
             files = [f for f in list_repo_files("evalplus/mbppplus", repo_type="dataset") if f.endswith(".parquet")]
             p = hf_hub_download("evalplus/mbppplus", files[0], repo_type="dataset")
             rows = pq.read_table(p).to_pylist()
             jsonl_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
-        elif bench == "math500":
+        elif cache_key == "math500":
             p = hf_hub_download("HuggingFaceH4/MATH-500", "test.jsonl", repo_type="dataset")
             jsonl_path.write_text(Path(p).read_text(encoding="utf-8"), encoding="utf-8")
-        elif bench == "ifeval":
+        elif cache_key == "ifeval":
             p = hf_hub_download("google/IFEval", "ifeval_input_data.jsonl", repo_type="dataset")
             jsonl_path.write_text(Path(p).read_text(encoding="utf-8"), encoding="utf-8")
+        elif cache_key == "mmlu_pro":
+            p = hf_hub_download("TIGER-Lab/MMLU-Pro", "data/test-00000-of-00001.parquet", repo_type="dataset")
+            rows = pq.read_table(p).to_pylist()
+            jsonl_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
         else:
             raise ValueError(f"Unsupported benchmark: {bench}")
 
     with open(jsonl_path, "r", encoding="utf-8") as f:
-        return [json.loads(ln) for ln in f if ln.strip()]
+        data = [json.loads(ln) for ln in f if ln.strip()]
+    if cache_key == "mmlu_pro":
+        per_subj = 50 if bench == "mmlu_pro_strat700" else mmlu_pro_per_subject
+        return stratify_mmlu_pro(data, per_subject=per_subj, seed=seed)
+    return data
 
 
 class OpenAIClient:
@@ -199,7 +258,9 @@ class OpenAIClient:
 
         dt = time.time() - t0
         msg = (data.get("choices") or [{}])[0].get("message") or {}
-        text = msg.get("content") or ""
+        raw_content = msg.get("content") or ""
+        reasoning_content = msg.get("reasoning_content") or ""
+        text = strip_think(raw_content) if self.enable_thinking or "<think>" in raw_content else raw_content
         tool_calls = msg.get("tool_calls") or []
         usage = data.get("usage") or {}
         timings = data.get("timings") or {}
@@ -219,6 +280,7 @@ class OpenAIClient:
             "draft_offered": timings.get("draft_n"),
             "draft_accepted": timings.get("draft_n_accepted"),
         }
+        self._last_reasoning = reasoning_content
         return text, tool_calls, meta
 
     def chat(self, system: str | None, user: str, max_tokens: int) -> tuple[str, dict[str, Any]]:
@@ -229,6 +291,7 @@ class OpenAIClient:
 # ---- Graders ----
 
 def extract_gpqa_letter(text: str) -> str:
+    text = strip_think(text)
     m = re.findall(r"\\boxed\{\s*\(?([A-Da-d])\)?\s*\}", text)
     if m:
         return m[-1].upper()
@@ -243,7 +306,32 @@ def extract_gpqa_letter(text: str) -> str:
     return ""
 
 
+def extract_mmlu_pro_letter(text: str, n_choices: int = 10) -> str:
+    """Extract a single MMLU-Pro option letter A..J bounded by `n_choices`."""
+    valid = MMLU_PRO_LETTERS[: max(1, min(n_choices, len(MMLU_PRO_LETTERS)))]
+    t = strip_think(text)
+    pats = [
+        r"(?:final\s+answer|the\s+answer|correct\s+answer|answer)\s*(?:is|:)\s*\*?\*?\(?([A-Ja-j])\)?\*?\*?(?:\b|\.|,|\)|$)",
+        r"\\boxed\{\s*\(?([A-Ja-j])\)?\s*\}",
+        r"(?:option|choice)\s+\(?([A-Ja-j])\)?\s+(?:is\s+correct|is\s+the\s+correct)",
+    ]
+    for pat in pats:
+        m = re.findall(pat, t, re.I)
+        for ch in reversed(m):
+            if ch.upper() in valid:
+                return ch.upper()
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    for ln in reversed(lines[-4:]):
+        m = re.findall(r"\(([A-J])\)|\b([A-J])\b", ln)
+        for a, b in reversed(m):
+            ch = (a or b).upper()
+            if ch in valid:
+                return ch
+    return ""
+
+
 def extract_python_code(text: str, prompt: str = "") -> str:
+    text = strip_think(text)
     blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, re.S | re.I)
     code = blocks[0] if blocks else text
     if prompt and re.search(r"^\s*def\s+\w+\s*\(", code, re.M):
@@ -306,6 +394,7 @@ def eval_mbpp_code(code: str, test_code: str, test_imports: Any, timeout_s: floa
 
 
 def extract_boxed(text: str) -> str:
+    text = strip_think(text)
     idx = text.rfind("\\boxed")
     if idx < 0:
         idx = text.rfind("\\fbox")
@@ -423,18 +512,42 @@ def run_benchmarks(args) -> None:
         }
     )
 
+    def _max_tok(base_default: int) -> int:
+        if args.max_tokens is not None:
+            return args.max_tokens
+        return max(base_default, 4096) if args.enable_thinking else base_default
+
     for bench in benches:
-        rows = ensure_dataset(bench, cache_dir, niah_lengths=niah_lengths, niah_trials=args.niah_trials)
+        rows = ensure_dataset(
+            bench,
+            cache_dir,
+            niah_lengths=niah_lengths,
+            niah_trials=args.niah_trials,
+            mmlu_pro_per_subject=args.mmlu_pro_per_subject,
+            seed=args.seed,
+        )
         if args.limit and args.limit > 0:
             rows = rows[: args.limit]
         log_path = out_dir / f"{args.run_name}_{bench}.jsonl"
         done_map: dict[str, dict] = {}
         if log_path.is_file():
+            kept_rows: list[dict] = []
+            dropped_errs = 0
             with open(log_path, "r", encoding="utf-8") as lf:
                 for ln in lf:
                     if ln.strip():
                         rec = json.loads(ln)
+                        if args.retry_errors and is_server_error_row(rec):
+                            dropped_errs += 1
+                            continue
                         done_map[str(rec["id"])] = rec
+                        kept_rows.append(rec)
+            if args.retry_errors and dropped_errs > 0:
+                print(f"  [{args.run_name} {bench}] --retry-errors: purged {dropped_errs} prior server-error row(s) for re-scoring", flush=True)
+                log_path.write_text(
+                    "\n".join(json.dumps(r, ensure_ascii=False) for r in kept_rows) + ("\n" if kept_rows else ""),
+                    encoding="utf-8",
+                )
 
         t0 = time.time()
         with open(log_path, "a", encoding="utf-8") as lf:
@@ -445,8 +558,10 @@ def run_benchmarks(args) -> None:
                     if rid in done_map:
                         continue
                     try:
-                        ans, meta = client.chat(sys_p, r["question"], max_tokens=args.max_tokens or 1024)
+                        ans, meta = client.chat(sys_p, r["question"], max_tokens=_max_tok(1024))
                         pred = extract_gpqa_letter(ans)
+                        if not pred and getattr(client, "_last_reasoning", ""):
+                            pred = extract_gpqa_letter(client._last_reasoning)
                         err = None
                     except Exception as e:
                         ans, meta, pred, err = "", {"error": str(e)}, "", str(e)
@@ -470,7 +585,7 @@ def run_benchmarks(args) -> None:
                         continue
                     user_p = f"Complete the following Python function:\n\n```python\n{r['prompt']}\n```"
                     try:
-                        ans, meta = client.chat(sys_p, user_p, max_tokens=args.max_tokens or 768)
+                        ans, meta = client.chat(sys_p, user_p, max_tokens=_max_tok(768))
                         code = extract_python_code(ans, r["prompt"])
                         ok, why = eval_humaneval_code(code, r["test"], r["entry_point"], timeout_s=to_s)
                     except Exception as e:
@@ -493,7 +608,7 @@ def run_benchmarks(args) -> None:
                     sample_assert = tests[0] if tests else ""
                     user_p = f"{r['prompt']}\n\nYour code should pass this test:\n```python\n{sample_assert}\n```"
                     try:
-                        ans, meta = client.chat(sys_p, user_p, max_tokens=args.max_tokens or 768)
+                        ans, meta = client.chat(sys_p, user_p, max_tokens=_max_tok(768))
                         code = extract_python_code(ans)
                         ok, why = eval_mbpp_code(code, r["test"], r.get("test_imports"), timeout_s=10.0)
                     except Exception as e:
@@ -513,8 +628,10 @@ def run_benchmarks(args) -> None:
                     if rid in done_map:
                         continue
                     try:
-                        ans, meta = client.chat(sys_p, r["problem"], max_tokens=args.max_tokens or 1536)
+                        ans, meta = client.chat(sys_p, r["problem"], max_tokens=_max_tok(1536))
                         pred = extract_boxed(ans)
+                        if not pred and getattr(client, "_last_reasoning", ""):
+                            pred = extract_boxed(client._last_reasoning)
                         err = None
                     except Exception as e:
                         ans, meta, pred, err = "", {"error": str(e)}, "", str(e)
@@ -535,7 +652,7 @@ def run_benchmarks(args) -> None:
                     if rid in done_map:
                         continue
                     try:
-                        ans, meta = client.chat(None, r["prompt"], max_tokens=args.max_tokens or 1280)
+                        ans, meta = client.chat(None, r["prompt"], max_tokens=_max_tok(1280))
                         g = grade_ifeval_item(ans, r["instruction_id_list"], r["kwargs"])
                         err = None
                     except Exception as e:
@@ -568,6 +685,46 @@ def run_benchmarks(args) -> None:
                         pl = sum(1 for v in done_map.values() if v.get("loose_ok"))
                         print(f"  [{args.run_name} {bench}] {len(done_map)}/{len(rows)} strict={100*ps/len(done_map):.1f}% loose={100*pl/len(done_map):.1f}%", flush=True)
 
+            elif bench in ("mmlu_pro", "mmlu_pro_strat700"):
+                sys_p = (
+                    "You are an expert across science, humanities, engineering, law, and mathematics. "
+                    "Think carefully step by step, then conclude your response with the single correct option letter "
+                    "in the exact format: Final Answer: (X)"
+                )
+                for idx, r in enumerate(rows):
+                    rid = f"mmlupro-{r['question_id']}"
+                    if rid in done_map:
+                        continue
+                    opts = r["options"]
+                    opt_lines = "\n".join(f"{MMLU_PRO_LETTERS[i]}. {o}" for i, o in enumerate(opts))
+                    user_p = f"Question:\n{r['question']}\n\nOptions:\n{opt_lines}\n\nProvide your final answer as Final Answer: (X)."
+                    try:
+                        ans, meta = client.chat(sys_p, user_p, max_tokens=_max_tok(1536))
+                        pred = extract_mmlu_pro_letter(ans, len(opts))
+                        if not pred and getattr(client, "_last_reasoning", ""):
+                            pred = extract_mmlu_pro_letter(client._last_reasoning, len(opts))
+                        err = None
+                    except Exception as e:
+                        ans, meta, pred, err = "", {"error": str(e)}, "", str(e)
+                    gold = str(r["answer"]).strip().upper()
+                    rec = {
+                        "id": rid,
+                        "question_id": r["question_id"],
+                        "category": r["category"],
+                        "gold": gold,
+                        "pred": pred,
+                        "ok": pred == gold,
+                        "meta": meta,
+                    }
+                    if err:
+                        rec["error"] = err
+                    done_map[rid] = rec
+                    lf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    lf.flush()
+                    if (idx + 1) % 50 == 0 or idx + 1 == len(rows):
+                        k_now = sum(1 for v in done_map.values() if v["ok"])
+                        print(f"  [{args.run_name} {bench}] {len(done_map)}/{len(rows)} ok={k_now} ({100*k_now/len(done_map):.1f}%)", flush=True)
+
             elif bench == "niah_multineedle":
                 sys_p = "You are a precise archive extraction assistant. Follow instructions strictly and return only the requested JSON object."
                 for idx, r in enumerate(rows):
@@ -575,7 +732,7 @@ def run_benchmarks(args) -> None:
                     if rid in done_map:
                         continue
                     try:
-                        ans, meta = client.chat(sys_p, r["prompt"], max_tokens=args.max_tokens or 128)
+                        ans, meta = client.chat(sys_p, r["prompt"], max_tokens=_max_tok(128))
                         g = grade_niah_item(ans, r["needles"])
                         err = None
                     except Exception as e:
@@ -614,9 +771,9 @@ def run_benchmarks(args) -> None:
                         continue
                     try:
                         if r["kind"] == "json_schema":
-                            ans, tc, meta = client.chat_full(sys_json, r["prompt"], max_tokens=args.max_tokens or 512)
+                            ans, tc, meta = client.chat_full(sys_json, r["prompt"], max_tokens=_max_tok(512))
                         else:
-                            ans, tc, meta = client.chat_full(sys_tool, r["prompt"], max_tokens=args.max_tokens or 512, tools=tools_spec)
+                            ans, tc, meta = client.chat_full(sys_tool, r["prompt"], max_tokens=_max_tok(512), tools=tools_spec)
                         ok, why = grade_json_tools_item(r, ans, tc)
                     except Exception as e:
                         meta, ok, why = {"error": str(e)}, False, f"request_error: {e}"
@@ -629,10 +786,27 @@ def run_benchmarks(args) -> None:
                         print(f"  [{args.run_name} {bench}] {len(done_map)}/{len(rows)} ok={k_now} ({100*k_now/len(done_map):.1f}%)", flush=True)
 
         n = len(rows)
-        vals = [done_map[k] for k in done_map if k in {str(r.get("task_id") if bench in ("humaneval", "humaneval_plus") else (f"Mbpp/{r['task_id']}" if bench == "mbpp_plus" else (f"ifeval-{r['key']}" if bench == "ifeval" else (r.get("unique_id") or f"math-{i:03d}" if bench == "math500" else (f"gpqa-{i:03d}" if bench == "gpqa_diamond" else r["id"]))))) for i, r in enumerate(rows)}]
+        def _row_id(i: int, r: dict) -> str:
+            if bench in ("humaneval", "humaneval_plus"):
+                return str(r["task_id"])
+            if bench == "mbpp_plus":
+                return f"Mbpp/{r['task_id']}"
+            if bench == "ifeval":
+                return f"ifeval-{r['key']}"
+            if bench == "math500":
+                return str(r.get("unique_id") or f"math-{i:03d}")
+            if bench == "gpqa_diamond":
+                return f"gpqa-{i:03d}"
+            if bench in ("mmlu_pro", "mmlu_pro_strat700"):
+                return f"mmlupro-{r['question_id']}"
+            return str(r["id"])
+
+        expected_ids = {_row_id(i, r) for i, r in enumerate(rows)}
+        vals = [done_map[k] for k in done_map if k in expected_ids]
         if not vals:
             vals = list(done_map.values())
         k = sum(1 for v in vals if v["ok"])
+        srv_errs = sum(1 for v in vals if is_server_error_row(v))
         lo, hi = wilson(k, n)
         tps = sorted(v["meta"]["gen_tps"] for v in vals if v.get("meta", {}).get("gen_tps"))
         med_tps = tps[len(tps) // 2] if tps else None
@@ -643,6 +817,7 @@ def run_benchmarks(args) -> None:
             "pct": round(100.0 * k / max(n, 1), 2),
             "wilson_95_ci": [lo, hi],
             "median_gen_tps": med_tps,
+            "server_errors": srv_errs,
             "wall_s": round(time.time() - t0, 1),
         }
 
@@ -651,17 +826,30 @@ def run_benchmarks(args) -> None:
             is_k = sum(int(v.get("strict_inst_ok", 0)) for v in vals)
             il_k = sum(int(v.get("loose_inst_ok", 0)) for v in vals)
             itot = sum(int(v.get("inst_total", 0)) for v in vals)
+            ps_pct = round(100.0 * k / max(n, 1), 2)
+            pl_pct = round(100.0 * pl_k / max(n, 1), 2)
+            is_pct = round(100.0 * is_k / max(itot, 1), 2)
+            il_pct = round(100.0 * il_k / max(itot, 1), 2)
             bench_summary.update({
-                "prompt_strict_pct": round(100.0 * k / max(n, 1), 2),
+                "prompt_strict_pct": ps_pct,
                 "prompt_loose_k": pl_k,
-                "prompt_loose_pct": round(100.0 * pl_k / max(n, 1), 2),
+                "prompt_loose_pct": pl_pct,
                 "prompt_loose_wilson_95_ci": list(wilson(pl_k, n)),
                 "inst_strict_k": is_k,
                 "inst_loose_k": il_k,
                 "inst_total": itot,
-                "inst_strict_pct": round(100.0 * is_k / max(itot, 1), 2),
-                "inst_loose_pct": round(100.0 * il_k / max(itot, 1), 2),
+                "inst_strict_pct": is_pct,
+                "inst_loose_pct": il_pct,
+                "avg4_composite_pct": round((ps_pct + pl_pct + is_pct + il_pct) / 4.0, 2),
             })
+        elif bench in ("mmlu_pro", "mmlu_pro_strat700"):
+            by_cat: dict[str, Any] = {}
+            for cat in sorted({str(v.get("category", "other")) for v in vals}):
+                sub = [v for v in vals if str(v.get("category", "other")) == cat]
+                ck = sum(1 for v in sub if v["ok"])
+                by_cat[cat] = {"k": ck, "n": len(sub), "pct": round(100.0 * ck / max(len(sub), 1), 2)}
+            bench_summary["per_subject_cap"] = 50 if bench == "mmlu_pro_strat700" else args.mmlu_pro_per_subject
+            bench_summary["by_category"] = by_cat
         elif bench == "niah_multineedle":
             tot_needles = sum(int(v.get("needles_total", 0)) for v in vals)
             rec_needles = sum(int(v.get("needles_recalled", 0)) for v in vals)
@@ -714,7 +902,8 @@ def run_benchmarks(args) -> None:
 
         summary["benchmarks"][bench] = bench_summary
         summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        print(f"==> DONE [{args.run_name} {bench}]: {k}/{n} = {100*k/max(n,1):.2f}% (95% CI [{lo}%, {hi}%], med {med_tps} tok/s)", flush=True)
+        err_tag = f", errs={srv_errs}" if srv_errs else ""
+        print(f"==> DONE [{args.run_name} {bench}]: {k}/{n} = {100*k/max(n,1):.2f}% (95% CI [{lo}%, {hi}%], med {med_tps} tok/s{err_tag})", flush=True)
 
 
 def run_speed(args) -> None:
@@ -888,10 +1077,23 @@ def run_selftest() -> None:
     ok3, why3 = grade_json_tools_item(jt[36], "17 * 23 = 391.", [])
     assert ok3, why3
 
-    # 4. Math & GPQA helpers
+    # 4. Math, GPQA, MMLU-Pro, <think> stripping, and --retry-errors helpers
     assert math_equiv(r"\frac{1}{2}", "0.5")
     assert extract_gpqa_letter("Therefore, Answer: C") == "C"
-    print("SELFTEST PASS: all 25 IFEval checkers, loose transforms, NIAH, JSON/Tools (40 items), Math, and GPQA verified!")
+    assert extract_gpqa_letter("<think>maybe A</think>\nAnswer: D") == "D"
+    assert strip_think("<think>internal chain</think>\nClean answer.") == "Clean answer."
+    assert extract_mmlu_pro_letter("Final Answer: (H)", 10) == "H"
+    assert extract_mmlu_pro_letter("<think>maybe A</think>\nTherefore, the correct answer is **J**.", 10) == "J"
+    assert extract_mmlu_pro_letter("So we obtain \\boxed{F}.", 10) == "F"
+    assert extract_mmlu_pro_letter("Option (C) is correct.", 10) == "C"
+    assert extract_mmlu_pro_letter("Final Answer: (J)", 4) == ""  # out-of-range choice rejected
+    sample_mmlu = [{"category": c, "question_id": i} for c in ("math", "law") for i in range(60)]
+    assert len(stratify_mmlu_pro(sample_mmlu, per_subject=50, seed=42)) == 100
+    assert len(stratify_mmlu_pro(sample_mmlu, per_subject=0, seed=42)) == 120
+    assert is_server_error_row({"ok": False, "why": "request_error: HTTP 500"})
+    assert is_server_error_row({"ok": False, "error": "timeout"})
+    assert not is_server_error_row({"ok": False, "why": "AssertionError: 1 != 2"})
+    print("SELFTEST PASS: all 25 IFEval checkers, loose transforms, NIAH, JSON/Tools (40 items), Math, GPQA, MMLU-Pro, <think> stripping, and error-retry verified!")
 
 
 def main() -> None:
@@ -906,15 +1108,17 @@ def main() -> None:
     r.add_argument(
         "--benches",
         default="gpqa_diamond,humaneval,humaneval_plus,mbpp_plus,math500,ifeval,niah_multineedle,json_tools",
-        help="Comma-separated benchmarks",
+        help="Comma-separated benchmarks (add mmlu_pro or mmlu_pro_strat700 for MMLU-Pro)",
     )
     r.add_argument("--temperature", type=float, default=0.0)
     r.add_argument("--seed", type=int, default=42)
-    r.add_argument("--enable-thinking", action="store_true", help="Enable model reasoning/thinking mode")
+    r.add_argument("--enable-thinking", action="store_true", help="Enable model reasoning/thinking mode (auto-raises default max_tokens to 4096)")
     r.add_argument("--reasoning-effort", default=None, help="Optional reasoning_effort (none, low, medium, high)")
     r.add_argument("--max-tokens", type=int, default=None, help="Override per-benchmark max_tokens")
     r.add_argument("--timeout", type=int, default=600, help="HTTP request timeout in seconds")
     r.add_argument("--limit", type=int, default=0, help="Optional max items per benchmark (0 = full dataset)")
+    r.add_argument("--mmlu-pro-per-subject", type=int, default=50, help="Stratified cap per MMLU-Pro discipline (default 50 -> 700 items; 0 = full 12,032)")
+    r.add_argument("--retry-errors", action="store_true", help="When resuming, purge and re-score any prior server/HTTP error rows")
     r.add_argument("--niah-lengths", default="4096,16384,32768,65536,131072", help="Comma-separated NIAH token lengths")
     r.add_argument("--niah-trials", type=int, default=3, help="Trials per NIAH context length")
     r.add_argument("--allow-code-exec", action="store_true", help="Required to execute generated Python locally")
